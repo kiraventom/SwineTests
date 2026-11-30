@@ -459,7 +459,12 @@ public class TestService(ILogger<TestService> Logger, Settings Settings, MockBot
             duelResults.All(r => r.WinnerWeightAfter - r.WinnerWeightBefore == r.LoserWeightBefore - r.LoserWeightAfter),
             $"{duelResults.Count} записей");
         Check("ставка не отрицательная", duelResults.All(r => r.WinnerWeightAfter >= r.WinnerWeightBefore));
-        Check("дуэли шли, если они включены", Settings.DuelChance <= 0 || duelResults.Count > 0, $"{duelResults.Count} записей");
+        // Дуэли открыты только свинам от MinDuelWeightKg: на коротком прогоне свины не успевают
+        // дорасти, и отсутствие боёв — не баг, а порог
+        var heavySwines = await context.Swines.CountAsync(s => s.Weight >= DuelBalance.MinDuelWeightKg);
+        Check($"дуэли шли, если включены и есть свины от {DuelBalance.MinDuelWeightKg} кг",
+            Settings.DuelChance <= 0 || duelResults.Count > 0 || heavySwines == 0,
+            $"{duelResults.Count} записей, свинов от порога: {heavySwines}");
 
         var expiredRequests = await context.DuelRequests
             .CountAsync(dr => dr.DateTime < ((MockDateTimeNowProvider)DtnProvider).UtcNow - DuelRequestExtensions.TTL);
