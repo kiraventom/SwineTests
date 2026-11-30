@@ -2,6 +2,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using SwineBot;
 using SwineBot.Actions.Commands.Duel;
+using SwineBot.BotMessages;
+using SwineBot.BotMessages.Duels;
 using SwineBot.Model;
 using SwineBot.Updates;
 using Telegram.Bot.Types;
@@ -121,6 +123,8 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
 
         var message = await Send(Attacker, $"/duel {Defender.TelegramId}", token);
         Check("вызов ушёл с двумя кнопками", message?.Keyboard?.InlineKeyboard?.Sum(r => r.Count()) == 2);
+        Check("владелец вызванного свина призван через @",
+            message?.Text.Contains($"@{Defender.Strategy}") == true, message?.Text.Split('\n').FirstOrDefault());
         Check("виден шанс на победу", message?.Text.Contains("Шанс на победу") == true);
         Check("видна ставка", message?.Text.Contains("Ставка") == true);
         Check("виден дебафф за отказ", message?.Text.Contains("Отказ") == true,
@@ -159,6 +163,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         var request = await Db(c => c.DuelRequests.AsNoTracking().OrderBy(dr => dr.RequestId).FirstAsync());
         var (attackerBefore, defenderBefore) = (await Weight(Attacker), await Weight(Defender));
 
+        var messagesBefore = sender.MessagesHistory.Count;
         var (_, toast) = await Press(Defender, $"accept_{request.RequestId}", token);
 
         var (attackerAfter, defenderAfter) = (await Weight(Attacker), await Weight(Defender));
@@ -170,9 +175,14 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         var result = await Db(c => c.DuelResults.AsNoTracking().OrderByDescending(r => r.DuelResultId).FirstAsync());
         Check("результат записан как бой", !result.IsDecline);
 
-        var edited = editor.Edited.LastOrDefault();
-        Check("сообщение заменено итогом", edited?.Text?.Contains("побеждает") == true, edited?.Text);
-        Check("кнопки сняты", edited?.Buttons == 0, $"buttons={edited?.Buttons}");
+        IBotMessage resultMessage = sender.MessagesHistory.Skip(messagesBefore).OfType<DuelResultMessage>().LastOrDefault();
+        Check("итог пришёл отдельным сообщением", resultMessage?.Text.Contains("побеждает") == true, resultMessage?.Text);
+        Check("сообщение вызова не переписано итогом",
+            editor.Edited.All(e => e.MessageId != request.MessageId || e.Text is null),
+            string.Join("; ", editor.Edited.Select(e => $"[{e.MessageId}] {e.Text?.Split('\n').FirstOrDefault()}")));
+        Check("с вызова сняты кнопки",
+            editor.Edited.Any(e => e.MessageId == request.MessageId && e.Text is null && e.Buttons == 0),
+            string.Join("; ", editor.Edited.Select(e => $"[{e.MessageId}] buttons={e.Buttons}")));
     }
 
     private async Task StepCooldown(CancellationToken token)
