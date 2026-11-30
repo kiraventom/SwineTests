@@ -34,6 +34,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         await Send(Attacker, "/feed", token);
         await Send(Defender, "/feed", token);
 
+        await StepWeightBan(token);
         await StepRequest(token);
         await StepDuelBlockedButFeedingAllowed(token);
         await StepAttackerCannotAnswer(token);
@@ -41,6 +42,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         await StepCooldown(token);
         await StepDeclineTakesSlaughterBonus(token);
         await StepIgnoredRequestIsDecline(token);
+        await StepExpiredCallSendsMessage(token);
         await StepSlaughterUnderRequestIsDecline(token);
         await StepInfoDoesNotCountDeclines(token);
         await StepMultiplierDecay(token);
@@ -118,7 +120,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
     {
         Console.WriteLine("-- вызов");
 
-        await SetWeights(100, 50);
+        await SetWeights(300, 150);
         await GiveSlaughters(Defender, 3);
 
         var message = await Send(Attacker, $"/duel {Defender.TelegramId}", token);
@@ -198,13 +200,14 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         Console.WriteLine("-- отказ применяет дебафф");
 
         Advance(73); // 72 часа + час: сбрасывает парный лимит, кулдаун и защиту проигравшего
-        await SetWeights(100, 50);
+        await SetWeights(300, 150);
         await Send(Attacker, $"/duel {Defender.TelegramId}", token);
 
         var request = await Db(c => c.DuelRequests.AsNoTracking().FirstAsync());
         var gloryBefore = await Db(c => Task.FromResult(SwineOf(c, Defender).Glory));
         var declinesBefore = await Db(c => Task.FromResult(SwineOf(c, Defender).Declines));
 
+        var messagesBefore = sender.MessagesHistory.Count;
         var (_, toast) = await Press(Defender, $"decline_{request.RequestId}", token);
 
         var declinesAfter = await Db(c => Task.FromResult(SwineOf(c, Defender).Declines));
@@ -232,9 +235,72 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
                 $"слава {gloryBefore}->{gloryAfter}, declines {declinesBefore}->{declinesAfter}");
         }
 
-        var edited = editor.Edited.LastOrDefault();
-        Check("сообщение про отказ", edited?.Text?.Contains("отказ") == true || edited?.Text?.Contains("трусов") == true || edited?.Text?.Contains("славы") == true,
-            edited?.Text);
+        IBotMessage declineMessage = sender.MessagesHistory.Skip(messagesBefore).OfType<DuelResponseMessage>().LastOrDefault();
+        Check("отказ пришёл отдельным сообщением",
+            declineMessage?.Text.Contains("отказ") == true || declineMessage?.Text.Contains("трусов") == true
+            || declineMessage?.Text.Contains("славы") == true,
+            declineMessage?.Text);
+        Check("сообщение вызова не переписано отказом",
+            editor.Edited.All(e => e.MessageId != request.MessageId || e.Text is null),
+            string.Join("; ", editor.Edited.Select(e => $"[{e.MessageId}] {e.Text?.Split('\n').FirstOrDefault()}")));
+        Check("с вызова сняты кнопки",
+            editor.Edited.Any(e => e.MessageId == request.MessageId && e.Text is null && e.Buttons == 0),
+            string.Join("; ", editor.Edited.Select(e => $"[{e.MessageId}] buttons={e.Buttons}")));
+    }
+
+    /// <summary>
+    /// Дуэли доступны только свинам от <see cref="DuelBalance.MinDuelWeightKg"/> кг:
+    /// ни сам вызвать, ни быть выбранным оппонентом.
+    /// </summary>
+    private async Task StepWeightBan(CancellationToken token)
+    {
+        Console.WriteLine("-- дуэли только от 150 кг");
+
+        await SetWeights(100, 140);
+
+        var own = await Send(Attacker, $"/duel {Defender.TelegramId}", token);
+        Check("легче порога не вызывает", own?.GetType().Name == "DuelWeightMessage", own?.GetType().Name);
+        Check("в отказе свой свин и его вес",
+            own?.Text.Contains("100 кг") == true && own.Text.Contains($"{DuelBalance.MinDuelWeightKg} кг") == true,
+            own?.Text);
+
+        await SetWeights(1_000, 140);
+
+        var opponent = await Send(Attacker, $"/duel {Defender.TelegramId}", token);
+        Check("лёгкого не выбирают оппонентом", opponent?.GetType().Name == "DuelWeightMessage", opponent?.GetType().Name);
+        Check("в отказе назван лёгкий оппонент", opponent?.Text.Contains("140 кг") == true, opponent?.Text);
+
+        var opponents = await Db(c => c.GetOpponents(SwineOf(c, Attacker).OwnerId, SwineOf(c, Attacker).GroupId.Value, now.UtcNow));
+        Check("в списке оппонентов нет свинов легче порога",
+            opponents.All(o => o.Swine.Weight >= DuelBalance.MinDuelWeightKg),
+            string.Join(", ", opponents.Select(o => $"{o.Swine.Name} {o.Swine.Weight} кг")));
+
+        Check("отказы не создают вызов", await Db(c => c.DuelRequests.AsNoTracking().CountAsync()) == 0);
+    }
+
+    /// <summary>
+    /// Нажатие по кнопке истёкшего вызова: отказ приходит новым сообщением, вызов не переписывается.
+    /// </summary>
+    private async Task StepExpiredCallSendsMessage(CancellationToken token)
+    {
+        Console.WriteLine("-- истёкший вызов отвечает отдельным сообщением");
+
+        Advance(73);
+        await SetWeights(300, 150);
+        await Send(Attacker, $"/duel {Defender.TelegramId}", token);
+
+        var request = await Db(c => c.DuelRequests.AsNoTracking().FirstAsync());
+        Advance(DuelRequestExtensions.TTL.TotalHours + 1);
+
+        var messagesBefore = sender.MessagesHistory.Count;
+        var (_, toast) = await Press(Defender, $"accept_{request.RequestId}", token);
+
+        IBotMessage expiredMessage = sender.MessagesHistory.Skip(messagesBefore).OfType<DuelResponseMessage>().LastOrDefault();
+        Check("истечение пришло отдельным сообщением", expiredMessage?.Text.Contains("истёк") == true, expiredMessage?.Text);
+        Check("тост про истечение", toast?.Contains("устарел") == true, toast);
+        Check("сообщение вызова не переписано истечением",
+            editor.Edited.All(e => e.MessageId != request.MessageId || e.Text is null));
+        Check("запрос закрыт", await Db(c => c.DuelRequests.AsNoTracking().CountAsync()) == 0);
     }
 
     private async Task StepIgnoredRequestIsDecline(CancellationToken token)
