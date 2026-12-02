@@ -6,6 +6,7 @@ using SwineBot.BotMessages;
 using SwineBot.BotMessages.Duels;
 using SwineBot.Model;
 using SwineBot.Updates;
+using SwineBot.Utils;
 using Telegram.Bot.Types;
 
 namespace SwineTests;
@@ -39,6 +40,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         await StepDuelBlockedButFeedingAllowed(token);
         await StepAttackerCannotAnswer(token);
         await StepAccept(token);
+        await StepHistoryCountsDuels(token);
         await StepCooldown(token);
         await StepDeclineTakesSlaughterBonus(token);
         await StepIgnoredRequestIsDecline(token);
@@ -185,6 +187,64 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         Check("с вызова сняты кнопки",
             editor.Edited.Any(e => e.MessageId == request.MessageId && e.Text is null && e.Buttons == 0),
             string.Join("; ", editor.Edited.Select(e => $"[{e.MessageId}] buttons={e.Buttons}")));
+    }
+
+    /// <summary>
+    /// /history рисует вес по кормёжкам, блевам и дуэлям. Дуэли в Feeds/WeightLosses не пишутся,
+    /// поэтому в ряд графика они идут по записанным «до/после»: ставка победителю в плюс,
+    /// проигравшему в минус. Проверяем сам ряд — на картинке этого не видно.
+    /// </summary>
+    private async Task StepHistoryCountsDuels(CancellationToken token)
+    {
+        Console.WriteLine("-- график /history учитывает дуэли");
+
+        var duel = await Db(c => c.DuelResults.AsNoTracking()
+            .Where(r => !r.IsDecline)
+            .OrderByDescending(r => r.DuelResultId)
+            .FirstAsync(token));
+
+        var stake = duel.WinnerWeightAfter - duel.WinnerWeightBefore;
+        var winnerId = (duel.AttackerWon ? duel.AttackerId : duel.DefenderId).Value;
+        var loserId = (duel.AttackerWon ? duel.DefenderId : duel.AttackerId).Value;
+
+        var winnerPoints = GraphBuilder.CollectChanges(winnerId, [], [], [duel]);
+        var loserPoints = GraphBuilder.CollectChanges(loserId, [], [], [duel]);
+        var strangerPoints = GraphBuilder.CollectChanges(-1, [], [], [duel]);
+
+        Check("ставка дуэли в плюс победителю на графике",
+            winnerPoints.Count == 1 && winnerPoints[0].Amount == stake,
+            $"{string.Join(", ", winnerPoints.Select(p => p.Amount))} при ставке {stake}");
+        Check("ставка дуэли в минус проигравшему на графике",
+            loserPoints.Count == 1 && loserPoints[0].Amount == -stake,
+            $"{string.Join(", ", loserPoints.Select(p => p.Amount))} при ставке {stake}");
+        Check("чужая дуэль в ряд графика не попадает", strangerPoints.Count == 0,
+            $"{strangerPoints.Count} точек");
+
+        // Отказ в v3 весового штрафа не несёт: «до/после» равные, ряд не должен прыгать
+        var decline = new DuelResult
+        {
+            AttackerId = 1, DefenderId = 2, AttackerWon = true, IsDecline = true,
+            DateTime = duel.DateTime,
+            WinnerWeightBefore = 100, WinnerWeightAfter = 100,
+            LoserWeightBefore = 200, LoserWeightAfter = 200,
+        };
+        var declinePoints = GraphBuilder.CollectChanges(2, [], [], [decline]);
+        Check("отказ не сдвигает вес на графике",
+            declinePoints.Count == 1 && declinePoints[0].Amount == 0,
+            string.Join(", ", declinePoints.Select(p => p.Amount)));
+
+        // Ряд идёт по времени, иначе линия рисует вес задом наперёд
+        var laterDuel = new DuelResult
+        {
+            AttackerId = 5, DefenderId = 6, AttackerWon = true, DateTime = duel.DateTime.AddHours(2),
+            WinnerWeightBefore = 50, WinnerWeightAfter = 55, LoserWeightBefore = 60, LoserWeightAfter = 55,
+        };
+        var feed = new Feed { SwineId = 5, DateTime = duel.DateTime.AddHours(1), Amount = 7 };
+
+        var ordered = GraphBuilder.CollectChanges(5, [feed], [], [laterDuel]);
+        Check("ряд графика идёт по времени: кормёжка, потом дуэль",
+            ordered.Count == 2 && ordered[0].Amount == 7 && ordered[1].Amount == 5,
+            string.Join(", ", ordered.Select(p => $"{p.DateTime:HH:mm} {p.Amount:+0;-0}")));
     }
 
     private async Task StepCooldown(CancellationToken token)
