@@ -47,6 +47,9 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         await StepExpiredCallSendsMessage(token);
         await StepSlaughterUnderRequestIsDecline(token);
         await StepInfoDoesNotCountDeclines(token);
+        await StepPrivateRequestGoesToPrivateChat(token);
+        await StepPrivateCancelEditsPrivateChat(token);
+        await StepPrivateRequestFallsBackToGroup(token);
         await StepMultiplierDecay(token);
         await StepSlaughterNeverLowersMultiplier(token);
 
@@ -436,6 +439,133 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
             loserInfo?.Text.Split('\n').FirstOrDefault(l => l.Contains("дуэл")));
     }
 
+    /// <summary>Как выглядит доставка в логе провала.</summary>
+    private static string Describe(Delivery delivery)
+        => delivery is null
+            ? "доставки нет"
+            : $"{(delivery.IsPrivateChat ? "личка" : "беседа")} {delivery.ChatId} {delivery.Message.GetType().Name}";
+
+    /// <summary>
+    /// /duel из лички: вызов адресован сопернику в личку, туда же обоим участникам приходит
+    /// итог, а беседа о приватной дуэли не узнаёт (ачивки в беседу — как и раньше).
+    /// </summary>
+    private async Task StepPrivateRequestGoesToPrivateChat(CancellationToken token)
+    {
+        Console.WriteLine("-- вызов из лички: запрос и итог в личке");
+
+        Advance(73);
+        await SetWeights(300, 150);
+
+        var messagesBefore = sender.MessagesHistory.Count;
+        var deliveriesBefore = sender.Deliveries.Count;
+
+        var confirmation = await SendPrivate(Attacker, $"/duel {Defender.TelegramId}", token);
+
+        IBotMessage requestMessage = sender.MessagesHistory.Skip(messagesBefore).OfType<DuelRequestMessage>().LastOrDefault();
+        Check("вызов из лички ушёл с двумя кнопками",
+            requestMessage?.Keyboard?.InlineKeyboard?.Sum(r => r.Count()) == 2);
+
+        var requestDelivery = sender.Deliveries.Skip(deliveriesBefore).FirstOrDefault(d => d.Message is DuelRequestMessage);
+        Check("вызов адресован в личку соперника",
+            requestDelivery is { IsPrivateChat: true } && requestDelivery.ChatId == Defender.TelegramId,
+            Describe(requestDelivery));
+        Check("в беседу вызов не попал",
+            sender.Deliveries.Skip(deliveriesBefore)
+                .All(d => d.Message is not DuelRequestMessage || d.ChatId != GROUP_TG_ID));
+        Check("вызывавшему пришло подтверждение в личку",
+            confirmation is DuelRequestSentMessage, confirmation?.GetType().Name);
+
+        var request = await Db(c => c.DuelRequests.AsNoTracking().OrderByDescending(dr => dr.RequestId).FirstAsync());
+        Check("запрос запомнил, где висит вызов", request.MessageChatId == Defender.TelegramId,
+            $"MessageChatId={request.MessageChatId}");
+
+        // Кнопок в беседе нет: напоминание должно отправлять в личку, а не давать ссылку в беседу
+        var reminder = await Send(Defender, "/duel", token);
+        Check("напоминание в беседе говорит про личку",
+            reminder is DuelReminderMessage && reminder.Text.Contains("в личке с ботом") == true,
+            reminder?.Text?.Split('\n').FirstOrDefault());
+
+        var outcomeDeliveriesBefore = sender.Deliveries.Count;
+        var (_, toast) = await PressIn(Defender, $"accept_{request.RequestId}", Defender.TelegramId, token);
+        Check("кнопку в личке нажали", toast is "Ваш свин победил!" or "Ваш свин проиграл", toast);
+
+        var outcomes = sender.Deliveries.Skip(outcomeDeliveriesBefore).Where(d => d.Message is DuelResultMessage).ToList();
+        Check("итог боя пришёл обоим участникам в личку",
+            outcomes.Count == 2 && outcomes.All(d => d.IsPrivateChat)
+            && outcomes.Select(d => d.ChatId).OrderBy(id => id)
+                .SequenceEqual(new[] { Attacker.TelegramId, Defender.TelegramId }.OrderBy(id => id)),
+            string.Join(", ", outcomes.Select(Describe)));
+        Check("итог приватной дуэли не ушёл в беседу", outcomes.All(d => d.ChatId != GROUP_TG_ID));
+        Check("с вызова в личке сняты кнопки",
+            editor.Edited.Any(e => e.ChatId == Defender.TelegramId && e.MessageId == request.MessageId && e.Buttons == 0),
+            string.Join("; ", editor.Edited.Select(e => $"[{e.ChatId}] {e.MessageId} buttons={e.Buttons}")));
+    }
+
+    /// <summary>Отмена вызова из лички правит сообщение там, где оно висит, — в личке соперника.</summary>
+    private async Task StepPrivateCancelEditsPrivateChat(CancellationToken token)
+    {
+        Console.WriteLine("-- отмена вызова из лички");
+
+        Advance(73);
+        await SetWeights(300, 150);
+        await SendPrivate(Attacker, $"/duel {Defender.TelegramId}", token);
+
+        var request = await Db(c => c.DuelRequests.AsNoTracking().OrderByDescending(dr => dr.RequestId).FirstAsync());
+        var cancel = await SendPrivate(Attacker, "/duelcancel", token);
+
+        Check("отмена вызова пришла вызывавшему", cancel is DuelCancelMessage, cancel?.GetType().Name);
+        Check("отмена правила сообщение в личке соперника",
+            editor.Edited.Any(e => e.ChatId == Defender.TelegramId && e.MessageId == request.MessageId
+                                   && e.Text?.Contains("отменён") == true),
+            string.Join("; ", editor.Edited.TakeLast(3).Select(e => $"[{e.ChatId}] {e.MessageId} {e.Text}")));
+        Check("вызов снят", await Db(c => c.DuelRequests.AsNoTracking().CountAsync()) == 0);
+    }
+
+    /// <summary>
+    /// Соперник ни разу не открывал чат с ботом: вызов из лички уходит в беседу, как раньше,
+    /// и дальше живёт обычной беседной жизнью.
+    /// </summary>
+    private async Task StepPrivateRequestFallsBackToGroup(CancellationToken token)
+    {
+        Console.WriteLine("-- вызов из лички: фолбэк в беседу, если личка недоступна");
+
+        Advance(73);
+        await SetWeights(300, 150);
+
+        sender.UndeliverableChats.Add(Defender.TelegramId);
+
+        var deliveriesBefore = sender.Deliveries.Count;
+
+        try
+        {
+            var confirmation = await SendPrivate(Attacker, $"/duel {Defender.TelegramId}", token);
+
+            var requestDelivery = sender.Deliveries.Skip(deliveriesBefore).FirstOrDefault(d => d.Message is DuelRequestMessage);
+            Check("недоставленный вызов вернулся в беседу",
+                requestDelivery is { IsPrivateChat: false } && requestDelivery.ChatId == GROUP_TG_ID,
+                Describe(requestDelivery));
+            Check("вызывавшему всё равно пришло подтверждение",
+                confirmation is DuelRequestSentMessage, confirmation?.GetType().Name);
+
+            var request = await Db(c => c.DuelRequests.AsNoTracking().OrderByDescending(dr => dr.RequestId).FirstAsync());
+            Check("запрос запомнил беседу", request.MessageChatId == GROUP_TG_ID,
+                $"MessageChatId={request.MessageChatId}");
+
+            var outcomeDeliveriesBefore = sender.Deliveries.Count;
+            var (_, toast) = await Press(Defender, $"accept_{request.RequestId}", token);
+            Check("вызов в беседе можно принять", toast is "Ваш свин победил!" or "Ваш свин проиграл", toast);
+
+            var outcomes = sender.Deliveries.Skip(outcomeDeliveriesBefore).Where(d => d.Message is DuelResultMessage).ToList();
+            Check("итог ушёл в беседу, как и до этой задачи",
+                outcomes.Count == 1 && outcomes[0].ChatId == GROUP_TG_ID && !outcomes[0].IsPrivateChat,
+                string.Join(", ", outcomes.Select(Describe)));
+        }
+        finally
+        {
+            sender.UndeliverableChats.Clear();
+        }
+    }
+
     private int SwineId(UserContext context, TestUser user) => SwineOf(context, user).SwineId;
 
     private static Swine SwineOf(UserContext context, TestUser user)
@@ -446,7 +576,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
 
     private static Swine AttackerSwine(UserContext context, TestUser user) => SwineOf(context, user);
 
-    private async Task<SwineBot.BotMessages.IBotMessage> Send(TestUser user, string command, CancellationToken token)
+    private async Task<IBotMessage> Send(TestUser user, string command, CancellationToken token)
     {
         using var scope = spf.CreateScope();
         var handler = scope.ServiceProvider.GetRequiredService<IUpdateHandler>();
@@ -459,7 +589,26 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         return sender.MessagesHistory.Count > before ? sender.MessagesHistory[^1] : null;
     }
 
-    private async Task<(UpdateHandleResult Result, string Toast)> Press(TestUser user, string data, CancellationToken token)
+    private Task<IBotMessage> SendPrivate(TestUser user, string command, CancellationToken token)
+        => SendUpdate(user, user.GeneratePrivateCommand(command), command, token);
+
+    private async Task<IBotMessage> SendUpdate(TestUser user, Telegram.Bot.Types.Update update, string command, CancellationToken token)
+    {
+        using var scope = spf.CreateScope();
+        var handler = scope.ServiceProvider.GetRequiredService<IUpdateHandler>();
+        var before = sender.MessagesHistory.Count;
+
+        var result = await handler.Handle(update, token);
+        if (!IsSuccess(result))
+            _failures.Add($"{user.Strategy} {command}: {result}");
+
+        return sender.MessagesHistory.Count > before ? sender.MessagesHistory[^1] : null;
+    }
+
+    private Task<(UpdateHandleResult Result, string Toast)> Press(TestUser user, string data, CancellationToken token)
+        => PressIn(user, data, GROUP_TG_ID, token);
+
+    private async Task<(UpdateHandleResult Result, string Toast)> PressIn(TestUser user, string data, long chatId, CancellationToken token)
     {
         using var scope = spf.CreateScope();
         var handler = scope.ServiceProvider.GetRequiredService<CallbackQueryHandler>();
@@ -469,7 +618,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
             Id = Guid.NewGuid().ToString(),
             From = new Telegram.Bot.Types.User { Id = user.TelegramId, FirstName = user.Strategy.ToString() },
             Data = data,
-            Message = new Message { Id = 1, Chat = new Chat { Id = GROUP_TG_ID } },
+            Message = new Message { Id = 1, Chat = new Chat { Id = chatId } },
         };
 
         var answersBefore = answerer.Answers.Count;

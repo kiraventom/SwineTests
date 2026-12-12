@@ -38,6 +38,9 @@ public class TestUser(TestUserStrategy strategy)
     /// <summary>Any command as this user, e.g. <c>/duel 1001</c> or <c>/info</c>.</summary>
     public Update GenerateCommand(string command) => GenerateUpdate(command);
 
+    /// <summary>Та же команда, но из лички с ботом: чат — сам пользователь.</summary>
+    public Update GeneratePrivateCommand(string command) => GenerateUpdate(command, privateChat: true);
+
     public Update GenerateHistory() => GenerateUpdate("/history");
 
     public Update TryGenerateFeed(UserContext context, AchievementController achievController, DateTime dt)
@@ -90,7 +93,7 @@ public class TestUser(TestUserStrategy strategy)
         return controller.GetLevel(achiev);
     }
 
-    private Update GenerateUpdate(string command)
+    private Update GenerateUpdate(string command, bool privateChat = false)
     {
         var entityLength = command.IndexOf(' ');
         if (entityLength < 0)
@@ -103,9 +106,9 @@ public class TestUser(TestUserStrategy strategy)
                 Chat = new Chat()
                 {
                     // Как настоящая супергруппа: у неё есть ссылки вида t.me/c/...
-                    Id = GroupTelegramId,
-                    Type = ChatType.Supergroup,
-                    Title = "Test"
+                    Id = privateChat ? TelegramId : GroupTelegramId,
+                    Type = privateChat ? ChatType.Private : ChatType.Supergroup,
+                    Title = privateChat ? null : "Test"
                 },
                 From = new Telegram.Bot.Types.User()
                 {
