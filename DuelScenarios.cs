@@ -47,6 +47,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         await StepExpiredCallSendsMessage(token);
         await StepSlaughterUnderRequestIsDecline(token);
         await StepInfoDoesNotCountDeclines(token);
+        await StepInfoShowsDuelStatus(token);
         await StepMultiplierDecay(token);
         await StepSlaughterNeverLowersMultiplier(token);
 
@@ -435,6 +436,100 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
             loserInfo?.Text.Contains("0 побед") == true && loserInfo.Text.Contains("1 поражение") == true,
             loserInfo?.Text.Split('\n').FirstOrDefault(l => l.Contains("дуэл")));
     }
+
+    /// <summary>
+    /// /info отвечает на два вопроса: когда свин снова может отправить вызов и с кем была
+    /// прошлая дуэль. Кулдаун — реальный остаток от последнего события (по тем же правилам
+    /// режет /duel), исход смотрится со стороны своего свина, отказ тоже расходует сутки.
+    /// </summary>
+    private async Task StepInfoShowsDuelStatus(CancellationToken token)
+    {
+        Console.WriteLine("-- /info: кулдаун и прошлая дуэль");
+
+        await SetWeights(300, 150);
+        await Exec(c => c.DuelResults.RemoveRange(c.DuelResults.AsTracking().ToList()));
+
+        var fresh = await Send(Attacker, "/info", token);
+        Check("/info без дуэлей: вызов доступен",
+            fresh?.Text.Contains("можно отправлять сейчас") == true, Line(fresh, "вызов"));
+        Check("/info без дуэлей: про прошлую дуэль молчит", fresh?.Text.Contains("Последняя дуэль") == false);
+
+        var dt = ((MockDateTimeNowProvider)now).UtcNow;
+
+        // Пять часов назад побили защитника: сутки ещё не вышли, соперник назван
+        await AddDuelResult(true, false, dt.AddHours(-5));
+        var afterWin = await Send(Attacker, "/info", token);
+        Check("/info считает остаток кулдауна, а не полные сутки",
+            afterWin?.Text.Contains("через 19 часов") == true, Line(afterWin, "вызов"));
+        Check("/info называет соперника и победу",
+            Line(afterWin, "Последняя дуэль") is {} winLine && winLine.Contains(Defender.Strategy.ToString()) && winLine.Contains("победа"),
+            Line(afterWin, "Последняя"));
+
+        // Вызывали нас и победили: для нашего свина это поражение
+        await AddDuelResult(true, false, dt.AddHours(-3), swap: true);
+        var afterLoss = await Send(Attacker, "/info", token);
+        Check("/info считает поражение со стороны своего свина",
+            Line(afterLoss, "Последняя дуэль") is {} lossLine && lossLine.Contains(Defender.Strategy.ToString()) && lossLine.Contains("поражение"),
+            Line(afterLoss, "Последняя"));
+
+        // Отказ соперника: боя не было, но сутки всё равно израсходованы
+        await AddDuelResult(true, true, dt.AddHours(-1));
+        var afterOpponentDecline = await Send(Attacker, "/info", token);
+        Check("/info называет отказ соперника",
+            Line(afterOpponentDecline, "Последняя дуэль") is {} opponentDeclineLine
+            && opponentDeclineLine.Contains("соперник отказался"), Line(afterOpponentDecline, "Последняя"));
+        Check("/info: отказ тоже даёт кулдаун",
+            afterOpponentDecline?.Text.Contains("через 23 часа") == true, Line(afterOpponentDecline, "вызов"));
+
+        // Отказались мы — исход с противоположной стороны
+        await AddDuelResult(true, true, dt.AddHours(-0.5), swap: true);
+        var afterOwnDecline = await Send(Attacker, "/info", token);
+        Check("/info называет свой отказ",
+            Line(afterOwnDecline, "Последняя дуэль") is {} ownDeclineLine && ownDeclineLine.Contains("свин отказался"),
+            Line(afterOwnDecline, "Последняя"));
+
+        // Остаток меньше часа — отдельная фраза, иначе вышло бы «через 1 час»
+        await Exec(c => c.DuelResults.RemoveRange(c.DuelResults.AsTracking().ToList()));
+        await AddDuelResult(true, false, dt.AddHours(-23.5));
+        var almost = await Send(Attacker, "/info", token);
+        Check("/info: меньше часа — отдельная фраза",
+            almost?.Text.Contains("меньше чем через час") == true, Line(almost, "вызов"));
+        Check("/info называет соперника и победу после боя почти сутки назад",
+            Line(almost, "Последняя дуэль") is {} almostLine && almostLine.Contains(Defender.Strategy.ToString()) && almostLine.Contains("победа"),
+            Line(almost, "Последняя"));
+
+        // Свин легче порога: обещать «можно сейчас» нельзя
+        await SetWeights(100, 150);
+        var light = await Send(Attacker, "/info", token);
+        Check("/info мелкому свину не обещает вызов",
+            light?.Text.Contains($"пока нельзя, дуэли со {DuelBalance.MinDuelWeightKg} кг") == true, Line(light, "вызов"));
+
+        await SetWeights(300, 150);
+    }
+
+    /// <summary>Кладёт запись о дуэле; <paramref name="swap"/> — вызывали нас.</summary>
+    private async Task AddDuelResult(bool attackerWon, bool isDecline, DateTime dateTime, bool swap = false)
+    {
+        await Exec(c =>
+        {
+            var us = SwineId(c, Attacker);
+            var them = SwineId(c, Defender);
+
+            c.DuelResults.Add(new DuelResult
+            {
+                AttackerId = swap ? them : us,
+                DefenderId = swap ? us : them,
+                AttackerWon = attackerWon,
+                IsDecline = isDecline,
+                DateTime = dateTime,
+                WinnerWeightBefore = 300, WinnerWeightAfter = 310,
+                LoserWeightBefore = 150, LoserWeightAfter = 140,
+            });
+        });
+    }
+
+    private static string Line(IBotMessage message, string marker)
+        => message?.Text?.Split('\n').FirstOrDefault(l => l.Contains(marker));
 
     private int SwineId(UserContext context, TestUser user) => SwineOf(context, user).SwineId;
 
