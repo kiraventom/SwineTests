@@ -25,6 +25,11 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
     private TestUser Attacker => users[0];
     private TestUser Defender => users[1];
 
+    // Свежая пара для приватной дуэли: у этих свинов ещё не было ни одного боя,
+    // поэтому ачивки за дуэль на ней выпадают гарантированно
+    private TestUser FreshAttacker => users[2];
+    private TestUser FreshDefender => users[3];
+
     public async Task<IReadOnlyList<string>> Run(CancellationToken token)
     {
         Console.WriteLine();
@@ -50,6 +55,8 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         await StepPrivateRequestGoesToPrivateChat(token);
         await StepPrivateCancelEditsPrivateChat(token);
         await StepPrivateRequestFallsBackToGroup(token);
+        await StepPrivateAchievementsGoToPrivateChannels(token);
+        await StepIgnoredCallAchievementIsAnnouncedImmediately(token);
         await StepMultiplierDecay(token);
         await StepSlaughterNeverLowersMultiplier(token);
 
@@ -566,7 +573,102 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         }
     }
 
+    /// <summary>
+    /// Приватная дуэль не показывает беседе ничего: достижения за первый бой свежей пары
+    /// приходят каждому владельцу в личку, а в беседу не уходит ни одного сообщения.
+    /// </summary>
+    private async Task StepPrivateAchievementsGoToPrivateChannels(CancellationToken token)
+    {
+        Console.WriteLine("-- вызов из лички: достижения тоже в личку");
+
+        Advance(73);
+        await Send(FreshAttacker, "/feed", token);
+        await Send(FreshDefender, "/feed", token);
+        await SetWeights(FreshAttacker, 300, FreshDefender, 150);
+
+        await SendPrivate(FreshAttacker, $"/duel {FreshDefender.TelegramId}", token);
+
+        var request = await Db(c => c.DuelRequests.AsNoTracking().OrderByDescending(dr => dr.RequestId).FirstAsync());
+
+        var deliveriesBefore = sender.Deliveries.Count;
+        var (_, toast) = await PressIn(FreshDefender, $"accept_{request.RequestId}", FreshDefender.TelegramId, token);
+        Check("кнопку в личке нажали", toast is "Ваш свин победил!" or "Ваш свин проиграл", toast);
+
+        var deliveries = sender.Deliveries.Skip(deliveriesBefore).ToList();
+        var achievements = deliveries.Where(d => d.Message is AchievementMessage).ToList();
+
+        Check("ачивки за первый бой выпали обоим участникам",
+            achievements.Any(a => a.ChatId == FreshAttacker.TelegramId)
+            && achievements.Any(a => a.ChatId == FreshDefender.TelegramId),
+            string.Join(", ", deliveries.Select(Describe)));
+        Check("ачивки приватной дуэли ушли только в личку своих свинов",
+            achievements.Count > 0 && achievements.All(a => a.IsPrivateChat
+                && (a.ChatId == FreshAttacker.TelegramId || a.ChatId == FreshDefender.TelegramId)),
+            string.Join(", ", achievements.Select(Describe)));
+        Check("после принятия приватного вызова в беседу не ушло ни одного сообщения",
+            deliveries.All(d => d.ChatId != GROUP_TG_ID),
+            string.Join(", ", deliveries.Select(Describe)));
+    }
+
     private int SwineId(UserContext context, TestUser user) => SwineOf(context, user).SwineId;
+
+    /// <summary>
+    /// Отказ без сообщения об исходе (вызов проигнорировали до TTL) объявляется сразу:
+    /// ачивка «получил отказ» не должна всплывать потом вместе с итогом следующей,
+    /// уже согласованной дуэли.
+    /// </summary>
+    private async Task StepIgnoredCallAchievementIsAnnouncedImmediately(CancellationToken token)
+    {
+        Console.WriteLine("-- игнор вызова до TTL: ачивка за отказ приходит сразу");
+
+        var caller = users[4];
+        var opponent = users[5];
+
+        Advance(73);
+        await Send(caller, "/feed", token);
+        await Send(opponent, "/feed", token);
+        await SetWeights(caller, 300, opponent, 150);
+
+        await SendPrivate(caller, $"/duel {opponent.TelegramId}", token);
+
+        // 13 часов тишины: вызов истекает, первое же сообщение в чате закрывает его отказом
+        Advance(13);
+        var deliveriesBefore = sender.Deliveries.Count;
+        await Send(opponent, "/feed", token);
+
+        var sweepDeliveries = sender.Deliveries.Skip(deliveriesBefore).ToList();
+        var sweepAchievements = sweepDeliveries.Where(d => d.Message is AchievementMessage).ToList();
+        Check("ачивка за проигнорированный вызов выдана в момент истечения",
+            sweepAchievements.Any(d => d.Message.Text.ToString().Contains("Не по зубам")),
+            string.Join(", ", sweepDeliveries.Select(d => Describe(d) + " :: " + d.Message.Text)));
+        // В том же окне защитник кормился в беседе и мог получить свою ачивку — смотрим только свина вызывавшего
+        var callerAchievements = sweepAchievements
+            .Where(d => d.Message.Text.ToString().Contains(caller.Strategy.ToString()))
+            .ToList();
+        Check("ачивка за истёкший приватный вызов ушла вызывавшему в личку",
+            callerAchievements.Count > 0
+            && callerAchievements.All(d => d.IsPrivateChat && d.ChatId == caller.TelegramId),
+            string.Join(", ", sweepAchievements.Select(d => Describe(d) + " :: " + d.Message.Text)));
+
+        // Следующая дуэль с тем же соперником: согласованная, ачивки за отказ в ней уже не будет
+        Advance(73);
+        await SendPrivate(caller, $"/duel {opponent.TelegramId}", token);
+        var request = await Db(c => c.DuelRequests.AsNoTracking().OrderByDescending(dr => dr.RequestId).FirstAsync());
+
+        var acceptDeliveriesBefore = sender.Deliveries.Count;
+        var (_, toast) = await PressIn(opponent, $"accept_{request.RequestId}", opponent.TelegramId, token);
+        Check("кнопку в личке нажали", toast is "Ваш свин победил!" or "Ваш свин проиграл", toast);
+
+        var acceptDeliveries = sender.Deliveries.Skip(acceptDeliveriesBefore).ToList();
+        Check("с итогом согласованной дуэли ачивка за отказ не приходит",
+            acceptDeliveries.Where(d => d.Message is AchievementMessage)
+                .All(d => !d.Message.Text.ToString().Contains("Не по зубам")),
+            string.Join(", ", acceptDeliveries.Select(d => Describe(d) + " :: " + d.Message.Text)));
+        Check("за согласованную дуэль ачивки пришли в личку, в беседу — ничего",
+            acceptDeliveries.All(d => d.ChatId != GROUP_TG_ID)
+            && acceptDeliveries.Any(d => d.Message is AchievementMessage),
+            string.Join(", ", acceptDeliveries.Select(Describe)));
+    }
 
     private static Swine SwineOf(UserContext context, TestUser user)
     {
@@ -747,6 +849,14 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
             swines.First(s => s.OwnerId == c.Users.First(u => u.TelegramId == Defender.TelegramId).UserId).Weight = defenderWeight;
         });
     }
+
+    private Task SetWeights(TestUser first, int firstWeight, TestUser second, int secondWeight)
+        => Exec(c =>
+        {
+            var swines = c.Swines.AsTracking().ToList();
+            swines.First(s => s.OwnerId == c.Users.First(u => u.TelegramId == first.TelegramId).UserId).Weight = firstWeight;
+            swines.First(s => s.OwnerId == c.Users.First(u => u.TelegramId == second.TelegramId).UserId).Weight = secondWeight;
+        });
 
     private async Task<int> Weight(TestUser user)
         => await Db(c => Task.FromResult(SwineOf(c, user).Weight));
