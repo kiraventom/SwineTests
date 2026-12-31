@@ -41,7 +41,7 @@ public static class GiftScenarios
         db.Groups.Add(new Group { GroupId = 1, TelegramId = chat });
         foreach (var id in new[] { 18, 41, 52, 53 })
         {
-            db.Users.Add(new User { UserId = id, TelegramId = id, FirstName = $"Player {id}" });
+            db.Users.Add(new User { UserId = id, TelegramId = id, FirstName = $"Player {id}", Tag = $"player{id}" });
             db.Swines.Add(new Swine { SwineId = id, OwnerId = id, GroupId = 1, Weight = 3000, Name = "Twins" });
             db.Infos.Add(new SwineInfo { SwineId = id });
         }
@@ -82,6 +82,9 @@ public static class GiftScenarios
             "новичок, чужое сообщение и чужая беседа не получили подарков");
 
         await Open(41, message);
+        const string truce = "Этот свин может без штрафа отказываться от дуэлей, на которые его вызывает свин @player18";
+        Check(sender.Deliveries.Last().Message.Text.Contains(truce),
+            "при выдаче перемирия указан владелец вызывающего свина");
         await Open(18, message);
         await Open(18, message);
         Check(sender.Deliveries.Count == 3 && answers.Alerts.Last() == "подарок уже выдан" &&
@@ -106,6 +109,9 @@ public static class GiftScenarios
         var messages = await achiev.Execute(new Update("/achiev", 1, 18, 18, chat, false));
         Check(messages.Last().Text.Contains("Право на реванш"), "спецподарок виден в /achiev");
 
+        var truceMessages = await achiev.Execute(new Update("/achiev", 1, 41, 41, chat, false));
+        Check(truceMessages.Last().Text.Contains(truce), "в /achiev защитника назван вызывающий свин");
+
         async Task<string> Decline(int attacker, int defender)
         {
             var request = new DuelRequest { AttackerId = attacker, DefenderId = defender, DateTime = now };
@@ -115,8 +121,12 @@ public static class GiftScenarios
             await db.SaveChangesAsync(token);
             return result;
         }
-        Check((await Decline(18, 41)).Contains("без штрафа") && db.Swines.Single(s => s.SwineId == 41).Glory == 0 &&
-              !(await Decline(52, 41)).Contains("без штрафа"), "перемирие не распространяется на других");
+        Check((await Decline(attacker: 18, defender: 41)).Contains("без штрафа") &&
+              (await Decline(attacker: 18, defender: 41)).Contains("без штрафа") &&
+              db.Swines.Single(s => s.SwineId == 41).Glory == 0, "защитник может отказываться многократно");
+        Check(!(await Decline(attacker: 41, defender: 18)).Contains("без штрафа") &&
+              !(await Decline(attacker: 52, defender: 41)).Contains("без штрафа"),
+            "перемирие не действует в обратную сторону и при вызове от третьего свина");
 
         sender.UndeliverableChats.Add(chat);
         try
