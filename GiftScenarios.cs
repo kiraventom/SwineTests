@@ -21,6 +21,7 @@ public static class GiftScenarios
 {
     public static async Task Run(string achievements, CancellationToken token)
     {
+        CheckGiftText();
         const long chat = -2027;
         var sender = new MockBotMessageSender();
         var answers = new MockCallbackQueryAnswerer();
@@ -82,10 +83,11 @@ public static class GiftScenarios
             "новичок, чужое сообщение и чужая беседа не получили подарков");
 
         await Open(41, message);
-        const string truce = "Этот свин может без штрафа отказываться от дуэлей, на которые его вызывает «Twins»";
-        Check(sender.Deliveries.Last().Message.Text.Contains(truce),
+        Check(sender.Deliveries.Last().Message.Text.Contains(@"Вечный бесштрафный отказ от дуэлей с Twins\."),
             "при выдаче перемирия указано имя вызывающего свина");
         await Open(18, message);
+        Check(sender.Deliveries.Last().Message.Text.Contains(@"Отмотка времени назад \+ шанс победы против Twins увеличен на 50% навсегда"),
+            "при выдаче реванша указано имя соперника");
         await Open(18, message);
         Check(sender.Deliveries.Count == 3 && answers.Alerts.Last() == "подарок уже выдан" &&
               db.Swines.Single(s => s.SwineId == 18).Weight == 3037 &&
@@ -107,17 +109,23 @@ public static class GiftScenarios
             "реванш работает в обе стороны только с одним соперником");
         var achiev = ActivatorUtilities.CreateInstance<AchievCommand>(sp);
         var messages = await achiev.Execute(new Update("/achiev", 1, 18, 18, chat, false));
-        Check(messages.Last().Text.Contains("Право на реванш"), "спецподарок виден в /achiev");
+        Check(messages.Last().Text.Contains("шанс победы против Twins увеличен на 50%"), "описание реванша в /achiev");
 
         var truceMessages = await achiev.Execute(new Update("/achiev", 1, 41, 41, chat, false));
-        Check(truceMessages.Last().Text.Contains(truce), "в /achiev защитника назван вызывающий свин");
+        Check(truceMessages.Last().Text.Contains(@"Бесштрафный отказ от дуэлей с Twins\.") &&
+              !truceMessages.Last().Text.Contains("Вечный"), "краткое описание перемирия в /achiev");
 
         var challenger = await db.Swines.AsTracking().SingleAsync(s => s.SwineId == 18, token);
+        var rival = await db.Swines.AsTracking().SingleAsync(s => s.SwineId == 41, token);
         challenger.Name = "Свин_реваншист";
+        rival.Name = "Боец+1";
         await db.SaveChangesAsync(token);
         var renamed = await achiev.Execute(new Update("/achiev", 1, 41, 41, chat, false));
-        Check(renamed.Last().Text.Contains(@"вызывает «Свин\_реваншист»") &&
-              !renamed.Last().Text.Contains("@player18"), "перемирие показывает новое имя соперника после переименования");
+        Check(renamed.Last().Text.Contains(@"Бесштрафный отказ от дуэлей с Свин\_реваншист\."),
+            "перемирие показывает новое имя соперника после переименования");
+        var rematchMessages = await achiev.Execute(new Update("/achiev", 1, 18, 18, chat, false));
+        Check(rematchMessages.Last().Text.Contains(@"шанс победы против Боец\+1 увеличен на 50%"),
+            "реванш показывает новое имя соперника после переименования");
 
         async Task<string> Decline(int attacker, int defender)
         {
@@ -216,6 +224,25 @@ public static class GiftScenarios
               !db.NewYearGifts.Any(g => g.SwineId == 18 || g.SwineId == heir.SwineId) &&
               !db.Achievements.Any(a => a.Type == AchievementType.NewYearRematch || a.Type == AchievementType.NewYearTruce) &&
               !await SpecialGifts.HasTruceAsync(db, 41, heir.SwineId), "наследник не получает подарок и эффекты");
+    }
+
+    private static void CheckGiftText()
+    {
+        static string Describe(GiftKind kind, int count) =>
+            new NewYearGift { Kind = kind, Remaining = count, Amount = 15 }.Describe();
+
+        Check(Describe(GiftKind.DuelChance, 1).EndsWith("на следующий бой.") &&
+              Describe(GiftKind.DuelChance, 3).EndsWith("+15% к шансу победы на следующие 3 боя.") &&
+              Describe(GiftKind.DuelChance, 5).EndsWith("на следующие 5 боёв."), "склонение количества боёв");
+        Check(Describe(GiftKind.IgnoreThrowup, 1).EndsWith("1 сдерживание блёва") &&
+              Describe(GiftKind.IgnoreThrowup, 2).EndsWith("2 сдерживания блёвов") &&
+              Describe(GiftKind.IgnoreThrowup, 5).EndsWith("5 сдерживаний блёвов"), "склонение количества сдерживаний");
+        Check(Describe(GiftKind.ExtraFeed, 1).EndsWith("на следующую кормёжку") &&
+              Describe(GiftKind.ExtraFeed, 4).EndsWith("на следующие 4 кормёжки") &&
+              Describe(GiftKind.ExtraFeed, 10).EndsWith("+15 кг на следующих 10 кормёжек"), "склонение количества кормёжек");
+        Check(Describe(GiftKind.FreeDecline, 1).EndsWith("от 1 дуэли без штрафа") &&
+              Describe(GiftKind.FreeDecline, 2).EndsWith("Можно отказаться от 2 дуэлей без штрафа") &&
+              Describe(GiftKind.FreeDecline, 5).EndsWith("от 5 дуэлей без штрафа"), "родительный падеж после «от»");
     }
 
     private static void Check(bool success, string description)
