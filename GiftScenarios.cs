@@ -82,9 +82,9 @@ public static class GiftScenarios
             "новичок, чужое сообщение и чужая беседа не получили подарков");
 
         await Open(41, message);
-        const string truce = "Этот свин может без штрафа отказываться от дуэлей, на которые его вызывает свин @player18";
+        const string truce = "Этот свин может без штрафа отказываться от дуэлей, на которые его вызывает «Twins»";
         Check(sender.Deliveries.Last().Message.Text.Contains(truce),
-            "при выдаче перемирия указан владелец вызывающего свина");
+            "при выдаче перемирия указано имя вызывающего свина");
         await Open(18, message);
         await Open(18, message);
         Check(sender.Deliveries.Count == 3 && answers.Alerts.Last() == "подарок уже выдан" &&
@@ -111,6 +111,13 @@ public static class GiftScenarios
 
         var truceMessages = await achiev.Execute(new Update("/achiev", 1, 41, 41, chat, false));
         Check(truceMessages.Last().Text.Contains(truce), "в /achiev защитника назван вызывающий свин");
+
+        var challenger = await db.Swines.AsTracking().SingleAsync(s => s.SwineId == 18, token);
+        challenger.Name = "Свин_реваншист";
+        await db.SaveChangesAsync(token);
+        var renamed = await achiev.Execute(new Update("/achiev", 1, 41, 41, chat, false));
+        Check(renamed.Last().Text.Contains(@"вызывает «Свин\_реваншист»") &&
+              !renamed.Last().Text.Contains("@player18"), "перемирие показывает новое имя соперника после переименования");
 
         async Task<string> Decline(int attacker, int defender)
         {
