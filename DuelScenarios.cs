@@ -139,7 +139,7 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
         Check("вызов ушёл с двумя кнопками", message?.Keyboard?.InlineKeyboard?.Sum(r => r.Count()) == 2);
         Check("владелец вызванного свина призван через @",
             message?.Text.Contains($"@{Defender.Strategy}") == true, message?.Text.Split('\n').FirstOrDefault());
-        Check("виден шанс на победу", message?.Text.Contains("Шанс на победу") == true);
+        Check("виден шанс на победу", message?.Text.Contains("Ваш шанс на победу") == true);
         Check("видна ставка", message?.Text.Contains("Ставка") == true);
         Check("виден дебафф за отказ", message?.Text.Contains("Отказ") == true,
             message?.Text.Split('\n').FirstOrDefault(l => l.Contains("Отказ")));
