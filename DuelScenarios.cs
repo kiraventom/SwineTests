@@ -652,6 +652,8 @@ public class DuelScenarios(IServiceScopeFactory spf, MockBotMessageSender sender
 
         // Следующая дуэль с тем же соперником: согласованная, ачивки за отказ в ней уже не будет
         Advance(73);
+        // Случайный блёв при /feed выше мог увести защитника ниже дуэльного порога.
+        await SetWeights(caller, 300, opponent, DuelBalance.MinDuelWeightKg);
         await SendPrivate(caller, $"/duel {opponent.TelegramId}", token);
         var request = await Db(c => c.DuelRequests.AsNoTracking().OrderByDescending(dr => dr.RequestId).FirstAsync());
 
