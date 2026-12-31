@@ -59,6 +59,8 @@ public class TestService(ILogger<TestService> Logger, Settings Settings, MockBot
         foreach (var strategy in Enum.GetValues<TestUserStrategy>())
             tryProgress.Users.Add(new TestUser(strategy));
 
+        await GiftScenarios.Run(Settings.AchievDataFile, stoppingToken);
+
         var scenarios = new DuelScenarios(spf, Sender, Answerer, Editor, DtnProvider, tryProgress.Users);
         _failures.AddRange(await scenarios.Run(stoppingToken));
 
