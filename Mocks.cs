@@ -11,6 +11,13 @@ namespace SwineTests;
 public class MockCallbackQueryAnswerer : ICallbackQueryAnswerer
 {
     public List<string> Answers { get; } = [];
+    public List<string> Alerts { get; } = [];
+
+    public Task Alert(string callbackQueryId, string text)
+    {
+        Alerts.Add(text);
+        return Task.CompletedTask;
+    }
 
     public Task Answer(string callbackQueryId, string text = null)
     {
